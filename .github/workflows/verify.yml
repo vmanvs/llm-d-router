@@ -1,0 +1,110 @@
+name: verify
+
+on:
+  push:
+    branches: ['ci/**']
+
+permissions:
+  contents: read
+
+env:
+  BASE: HEAD~1
+  PROD_FILE: pkg/coordinator/steps/asyncbroker/quota.go
+  TEST_PKG: ./pkg/coordinator/steps/asyncbroker/
+
+jobs:
+  red-green:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: New tests pass with the fix
+        run: |
+          go test -race -count=5 -v -run '^TestAsyncQuota(ClassifyLostAllRepliesRollsBackSlot|CanceledClassifySkipsRedis|FailedIncrementMarksGuardAborted|FailedClassifyRollsBackOnlyItsSlot)$' "$TEST_PKG"
+      - name: New tests fail without the fix
+        run: |
+          git checkout "$BASE" -- "$PROD_FILE"
+          printf '\nconst quotaRollbackTimeout = 2 * time.Second\n' >> "$PROD_FILE"
+          for t in \
+            TestAsyncQuotaClassifyLostAllRepliesRollsBackSlot \
+            TestAsyncQuotaCanceledClassifySkipsRedis \
+            TestAsyncQuotaFailedIncrementMarksGuardAborted \
+            TestAsyncQuotaFailedClassifyRollsBackOnlyItsSlot; do
+            echo "=== RED check: $t ==="
+            if go test -race -count=1 -v -run "^${t}$" "$TEST_PKG" > red.log 2>&1; then
+              cat red.log
+              echo "::error::$t passed without the fix"
+              exit 1
+            fi
+            grep -E -- '^(=== RUN|--- FAIL|--- PASS|\s+quota_test\.go)' red.log || cat red.log
+          done
+          echo "all 4 new tests fail without the fix, as required"
+
+  coordinator-unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create Go cache dirs
+        id: go-cache
+        run: |
+          mkdir -p "$HOME/.cache/llm-d-gomodcache" "$HOME/.cache/llm-d-gobuildcache"
+          echo "mod=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_OUTPUT"
+          echo "build=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_OUTPUT"
+      - name: Run coordinator unit tests
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: make -f Makefile.coord.mk test-unit
+
+  presubmit-and-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Create Go cache dirs
+        id: go-cache
+        run: |
+          mkdir -p "$HOME/.cache/llm-d-gomodcache" "$HOME/.cache/llm-d-gobuildcache"
+          echo "mod=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_OUTPUT"
+          echo "build=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_OUTPUT"
+      - name: Verify go.mod and go.sum are tidy
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: go mod tidy -diff
+      - name: Verify the Envoy dependency boundary
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: go test -count=1 ./test/integration/deps/
+      - name: Verify copyright notices
+        run: make verify-boilerplate
+      - name: Verify review playbook
+        run: python3 hack/render_playbook.py --check
+      - name: Run make format and check changed package
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: |
+          make format
+          git diff --exit-code -- pkg/coordinator/steps/asyncbroker/
+      - name: Run make lint
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: make lint LINT_NEW_ONLY=false
+      - name: Run make lint-security
+        env:
+          GO_MOD_CACHE_VOL: ${{ steps.go-cache.outputs.mod }}
+          GO_BUILD_CACHE_VOL: ${{ steps.go-cache.outputs.build }}
+        run: make lint-security
